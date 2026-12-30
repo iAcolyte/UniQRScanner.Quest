@@ -29,17 +29,70 @@ public final class CameraStream {
     private volatile int result;
     private boolean received, closed, opening;
 
+    private Context contextForStereo;
+    private int eye;
+    private CameraStream right;
+    private long timestamp, waitingSince;
+    private boolean paired, mono;
+    private int diagnostics;
+
+    public ByteBuffer enableStereo() {
+        right = new CameraStream();
+        right.eye = 1;
+        return right.buffer();
+    }
+
     public ByteBuffer buffer() { return pixels; }
 
     public int acquire() {
+        int left = lockFrame();
+        if (left != 1 || right == null || mono) return left;
+        int other = right.lockFrame();
+        boolean discardLeft = false;
+        if (other == 1) {
+            long delta = timestamp - right.timestamp;
+            if (diagnostics < 6) {
+                diagnostics++;
+                Log.i(TAG, "Stereo delta us=" + delta / 1000);
+            }
+            if (timestamp > 0 && right.timestamp > 0 && Math.abs(delta) <= 8000000L) {
+                paired = true;
+                waitingSince = 0;
+                return 2;
+            }
+            discardLeft = delta < 0;
+            right.slot.set(discardLeft ? READY : EMPTY);
+        }
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (waitingSince == 0) waitingSince = now;
+        if (other < 0) {
+            mono = true;
+            right.stop();
+            Log.w(TAG, "Using left camera only, right status=" + other);
+            return 1;
+        }
+        if (now - waitingSince >= 350) {
+            waitingSince = 0;
+            return 1;
+        }
+        slot.set(discardLeft ? EMPTY : READY);
+        return 0;
+    }
+
+    private int lockFrame() {
         int status = result;
         if (status != 0) return status;
         return slot.compareAndSet(READY, READING) ? 1 : 0;
     }
 
-    public void release() { slot.set(EMPTY); }
+    public void release() {
+        if (paired) right.release();
+        paired = false;
+        slot.set(EMPTY);
+    }
 
     public void start(Context context) {
+        contextForStereo = context;
         thread.start();
         handler = new Handler(thread.getLooper());
         handler.post(() -> open(context));
@@ -61,23 +114,39 @@ public final class CameraStream {
         return -1;
     }
 
+    public static float[] calibration(Context context, int eye) throws CameraAccessException {
+        CameraManager manager = context.getSystemService(CameraManager.class);
+        for (String id : manager.getCameraIdList()) {
+            CameraCharacteristics cc = manager.getCameraCharacteristics(id);
+            if (scalar(cc,"camera_source") != 0 || scalar(cc,"position") != eye) continue;
+            float[] k = cc.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+            float[] q = cc.get(CameraCharacteristics.LENS_POSE_ROTATION);
+            float[] t = cc.get(CameraCharacteristics.LENS_POSE_TRANSLATION);
+            android.graphics.Rect area = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (k == null || q == null || t == null || area == null) continue;
+            return new float[] { area.width(), area.height(), k[0], k[1], k[2], k[3],
+                q[0], q[1], q[2], q[3], t[0], t[1], t[2] };
+        }
+        return new float[0];
+    }
+
     private void open(Context context) {
         try {
             CameraManager manager = context.getSystemService(CameraManager.class);
             for (String id : manager.getCameraIdList()) {
                 CameraCharacteristics cc = manager.getCameraCharacteristics(id);
-                if (scalar(cc,"camera_source") != 0 || scalar(cc,"position") != 0) continue;
+                if (scalar(cc,"camera_source") != 0 || scalar(cc,"position") != eye) continue;
                 StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                 Size[] sizes = map == null ? null : map.getOutputSizes(ImageFormat.YUV_420_888);
                 if (sizes == null || !java.util.Arrays.asList(sizes).contains(new Size(W,H))) continue;
-                Log.i(TAG, "open left id=" + id + " orientation=" + cc.get(CameraCharacteristics.SENSOR_ORIENTATION));
+                Log.i(TAG, "open eye=" + eye + " id=" + id + " orientation=" + cc.get(CameraCharacteristics.SENSOR_ORIENTATION));
                 reader = ImageReader.newInstance(W,H,ImageFormat.YUV_420_888,3);
                 reader.setOnImageAvailableListener(this::frame, handler);
                 manager.openCamera(id, callback, handler);
                 opening = true;
                 return;
             }
-            finish(-3, "left camera or size unavailable");
+            finish(-3, "camera or size unavailable eye=" + eye);
         } catch (Exception e) { fail(e); }
     }
 
@@ -119,9 +188,18 @@ public final class CameraStream {
             Image.Plane y = image.getPlanes()[0];
             if (y.getPixelStride() != 1 || image.getWidth() != W || image.getHeight() != H)
                 throw new IllegalStateException("Unexpected plane layout");
+            if (!received && right != null) {
+                try { right.start(contextForStereo); }
+                catch (RuntimeException e) {
+                    Log.w(TAG, "Right camera unavailable", e);
+                    right.finish(-2, "right startup failed");
+                }
+            }
             received = true;
-            if (!slot.compareAndSet(EMPTY, WRITING)) return;
+            if (!slot.compareAndSet(EMPTY, WRITING) &&
+                !((eye == 1 || right != null) && slot.compareAndSet(READY, WRITING))) return;
             Luma.copy(y.getBuffer(), y.getRowStride(), W, H, pixels);
+            timestamp = image.getTimestamp();
             slot.set(READY);
         } catch (Exception e) { fail(e); }
     }
@@ -142,6 +220,7 @@ public final class CameraStream {
     private void finish(int code, String reason) {
         if (closed) return;
         closed = true;
+        if (right != null) right.stop();
         result = code;
         if (session != null) session.close();
         if (device != null) device.close();

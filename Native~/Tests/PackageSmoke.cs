@@ -8,7 +8,15 @@ using UnityEngine;
 using Clock = System.Diagnostics.Stopwatch;
 
 public static class PackageSmoke {
-    sealed class Camera : IQrFrameSource {
+    sealed class Camera : IQrStereoSource {
+        public int RightWidth => Width;
+        public int RightHeight => Height;
+        public byte[]? RightFrame { get; set; }
+        public bool Located;
+        public bool TryLocate(QrPosition left, QrPosition right, out QrGeometry geometry) {
+            geometry = new QrGeometry(new Pose(Vector3.forward, Quaternion.identity), Vector2.one, default, default, default, default);
+            return Located;
+        }
         public int Width => 1280;
         public int Height => 960;
         public bool RequestingPermission { get; set; }
@@ -49,7 +57,116 @@ public static class PackageSmoke {
         throw new Exception("Expected token cancellation");
     }
 
+    sealed class TestFilter : IJitterFilter {
+        public int Resets, Samples;
+        public void Reset() => Resets++;
+        public void Apply(Pose raw, Vector2 size, double time, out Pose pose, out Vector2 extent) {
+            Samples++;
+            pose = new Pose(raw.position * 2, raw.rotation);
+            extent = size * 3;
+        }
+    }
+
+    static void CheckTracking() {
+        var plane = Frame("plain");
+        var camera = new Camera { Frame = plane, RightFrame = plane, Located = true, State = QrFrameState.Ready };
+        using var scanner = new QrScanner(camera, new QrLinkParser("example"), 640, 480);
+        int thread = Thread.CurrentThread.ManagedThreadId;
+        int callbacks = 0;
+        var options = new QrTrackingOptions { TargetFrameRate = 60, RecognitionDuration = .08f };
+        var scan = scanner.ScanAsync(QrScanRequest.Text(), options, data => {
+            Check(Thread.CurrentThread.ManagedThreadId == thread, "callback thread");
+            if (++callbacks == 1) {
+                Check(data.HasPose && data.Progress == 0, "pose before completion");
+                camera.Located = false;
+            }
+        });
+        Pump(scanner);
+        var result = scan.GetAwaiter().GetResult();
+        Check(result.Status == QrScanStatus.Success && result.HasPose && result.Size == Vector2.one &&
+            callbacks >= 2 && camera.Stops == 1, "last pose and shutdown");
+        options.RecognitionDuration = 0;
+        camera.RightFrame = null;
+        var noPose = scanner.ScanAsync(default, options, d => Check(d.State == QrTrackingState.Completed &&
+            d.Progress == 1 && !d.HasPose, "missing pose"));
+        Pump(scanner);
+        var noPoseResult = noPose.GetAwaiter().GetResult();
+        Check(noPoseResult.Status == QrScanStatus.Success && !noPoseResult.HasPose, "unpaired success");
+        options.Mode = QrTrackingMode.Continuous;
+        int count = 0;
+        var tracking = scanner.ScanAsync(default, options, d => {
+            Check(d.Progress == 1 && d.State == QrTrackingState.Tracking, "continuous");
+            if (++count == 4) scanner.Cancel();
+        });
+        Pump(scanner);
+        Check(tracking.GetAwaiter().GetResult().Status == QrScanStatus.Cancelled &&
+            count == 4 && camera.Starts == camera.Stops, "continuous cancel");
+
+        var filter = new TestFilter();
+        options.Filter = filter;
+        camera.Located = true;
+        camera.RightFrame = plane;
+        var badge = Frame("badge");
+        int seen = 0;
+        var filtered = scanner.ScanAsync(default, options, d => {
+            Check(d.HasPose && d.Pose.position == Vector3.forward * 2 && d.Size == Vector2.one * 3 &&
+                d.Progress == 1 && d.Position.HasValue, "filtered callback");
+            if (++seen == 2) camera.Frame = camera.RightFrame = badge;
+            if (seen == 4) scanner.Cancel();
+        });
+        options.Filter = null;
+        Pump(scanner);
+        Check(filtered.GetAwaiter().GetResult().Status == QrScanStatus.Cancelled &&
+            filter.Resets == 2 && filter.Samples == 4, "filter snapshot and new payload");
+        options.Filter = filter;
+        options.Mode = QrTrackingMode.Single;
+        var single = scanner.ScanAsync(default, options, d => Check(d.State == QrTrackingState.Completed, "complete"));
+        Pump(scanner);
+        var final = single.GetAwaiter().GetResult();
+        Check(final.Status == QrScanStatus.Success && final.Pose.position == Vector3.forward * 2 &&
+            final.Size == Vector2.one * 3 && filter.Resets == 3 && filter.Samples == 5, "filtered result and reuse");
+
+        float[] Lens(float x) => new float[] { 1280, 960, 1000, 1000, 640, 480, 1, 0, 0, 0, x, 0, 0 };
+        var stereo = new QuestStereoProjection(Lens(-.032f), Lens(.032f), 1280, 960);
+        var head = new Pose(new Vector3(1, 2, 3), Quaternion.Euler(0, 30, 0));
+        foreach (float yaw in new float[] { -30, 0, 30 }) {
+            var rotation = Quaternion.Euler(15, yaw, 25);
+            QrPosition Corners(float eye) {
+                int[] pixels = new int[8];
+                int index = 0;
+                foreach (var corner in new[] { new Vector3(-1,1), new Vector3(1,1), new Vector3(1,-1), new Vector3(-1,-1) }) {
+                    var v = rotation * corner * .07f + Vector3.forward * .55f;
+                    pixels[index++] = Mathf.RoundToInt(640 + (v.x - eye) * 1000 / v.z);
+                    pixels[index++] = Mathf.RoundToInt(480 - v.y * 1000 / v.z);
+                }
+                return System.Runtime.InteropServices.MemoryMarshal.Read<QrPosition>(
+                    System.Runtime.InteropServices.MemoryMarshal.AsBytes(pixels.AsSpan()));
+            }
+            var left = Corners(-.032f);
+            var right = Corners(.032f);
+            Check(stereo.TryLocate(left, right, head, out var g), "stereo");
+            Check(Vector3.Distance(g.Pose.position, head.position + head.rotation * Vector3.forward * .55f) < .005f &&
+                Vector2.Distance(g.Size, Vector2.one * .14f) < .01f &&
+                Quaternion.Angle(g.Pose.rotation, head.rotation * rotation) < 4 &&
+                Vector3.Dot(g.Normal, head.position - g.Pose.position) > 0, "plane orientation");
+            Check(!stereo.TryLocate(left, left, head, out _), "no disparity");
+            if (yaw == 30) {
+                for (int i = 0; i < 1000; i++) stereo.TryLocate(left, right, head, out _);
+                var timer = new Clock();
+                long start = GC.GetAllocatedBytesForCurrentThread();
+                timer.Start();
+                int valid = 0;
+                for (int i = 0; i < 10000; i++) if (stereo.TryLocate(left, right, head, out _)) valid++;
+                timer.Stop();
+                long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+                Check(valid == 10000, "pose benchmark");
+                Debug.Log($"Stereo pose 10000 elapsedMs={timer.Elapsed.TotalMilliseconds:F3} allocated={bytes}");
+            }
+        }
+    }
+
     public static void Run() {
+        CheckTracking();
         var parser = new QrLinkParser("example");
         const string url = "example://v1/operation/123";
         Check(parser.TryParse("example://v1/other/a%20b?k=1&k=2", out var link)
