@@ -1,0 +1,11 @@
+{
+  "references": [
+    "UniQRScanner"
+  ],
+  "rootNamespace": "UniQRScanner.Quest",
+  "includePlatforms": [
+    "Android",
+    "Editor"
+  ],
+  "name": "UniQRScanner.Quest"
+}

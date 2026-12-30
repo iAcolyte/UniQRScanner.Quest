@@ -1,0 +1,13 @@
+# Local editor and OS files
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+/Native~/build-camera/
+__pycache__/
+*.pyc

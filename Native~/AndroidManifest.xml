@@ -1,0 +1,1 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.iacolyte.uniqrscanner.quest"><uses-permission android:name="horizonos.permission.HEADSET_CAMERA"/></manifest>

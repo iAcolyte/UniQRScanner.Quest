@@ -1,0 +1,30 @@
+{
+  "dependencies": {
+    "com.unity.modules.androidjni": "1.0.0",
+    "com.iacolyte.uniqrscanner": "0.1.0"
+  },
+  "unity": "6000.3",
+  "displayName": "UniQRScanner.Quest",
+  "description": "Scan QR codes on Meta Quest 3 and 3S with Android Camera2. Includes camera permission handling and an optional grayscale preview.",
+  "keywords": [
+    "qr",
+    "scanner",
+    "quest",
+    "android",
+    "camera2",
+    "xr"
+  ],
+  "author": {
+    "name": "Aleksandr Gorozhankin",
+    "url": "https://github.com/iAcolyte"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iAcolyte/UniQRScanner.Quest.git"
+  },
+  "documentationUrl": "https://github.com/iAcolyte/UniQRScanner.Quest#readme",
+  "licensesUrl": "https://github.com/iAcolyte/UniQRScanner.Quest/blob/main/LICENSE.md",
+  "license": "MIT",
+  "version": "0.1.0",
+  "name": "com.iacolyte.uniqrscanner.quest"
+}
